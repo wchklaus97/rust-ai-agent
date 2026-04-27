@@ -1,0 +1,5 @@
+/target/
+.env
+chat.json
+rag_index.json
+.DS_Store
