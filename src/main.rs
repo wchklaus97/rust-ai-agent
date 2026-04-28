@@ -2,6 +2,7 @@
 
 mod agent_tools;
 mod chat;
+mod debug_ndjson;
 mod rag;
 mod session;
 
@@ -13,6 +14,20 @@ use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let run_id = std::env::var("DEBUG_RUN_ID").unwrap_or_else(|_| "pre-fix".into());
+    // #region agent log
+    debug_ndjson::log(
+        "H1",
+        "main.rs:main",
+        "startup",
+        serde_json::json!({
+            "workspace_env_set": std::env::var("WORKSPACE_DIR").is_ok(),
+            "model_source": std::env::var("MODEL_SOURCE").unwrap_or_else(|_| "ollama".into()),
+            "demo": std::env::var("RAG_STARTER_DEMO").unwrap_or_default()
+        }),
+        &run_id,
+    );
+    // #endregion
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -26,7 +41,35 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| std::env::current_dir().expect("cwd"));
 
     let source = std::env::var("MODEL_SOURCE").unwrap_or_else(|_| "ollama".into());
-    let (session, workspace) = ChatSession::build(workspace, source.as_str()).await?;
+    let (session, workspace) = match ChatSession::build(workspace, source.as_str()).await {
+        Ok(x) => {
+            // #region agent log
+            debug_ndjson::log(
+                "H1",
+                "main.rs:main",
+                "build_ok",
+                serde_json::json!({
+                    "workspace": x.1.display().to_string(),
+                    "source": source
+                }),
+                &run_id,
+            );
+            // #endregion
+            x
+        }
+        Err(e) => {
+            // #region agent log
+            debug_ndjson::log(
+                "H1",
+                "main.rs:main",
+                "build_err",
+                serde_json::json!({"error": e.to_string()}),
+                &run_id,
+            );
+            // #endregion
+            return Err(e);
+        }
+    };
 
     let chat_path = workspace.join("chat.json");
     let mut conversation = Conversation::load(&chat_path)?;
@@ -46,6 +89,15 @@ async fn main() -> Result<()> {
                     conversation.push_assistant(reply);
                 }
                 Err(e) => {
+                    // #region agent log
+                    debug_ndjson::log(
+                        "H5",
+                        "main.rs:main",
+                        "demo_chat_err",
+                        serde_json::json!({"error": e.to_string(), "q_len": q.len()}),
+                        &run_id,
+                    );
+                    // #endregion
                     return Err(e);
                 }
             }
@@ -79,12 +131,33 @@ async fn main() -> Result<()> {
         let history = conversation.rig_history();
         match session.chat(history, line).await {
             Ok(reply) => {
+                // #region agent log
+                debug_ndjson::log(
+                    "H2",
+                    "main.rs:main",
+                    "chat_ok",
+                    serde_json::json!({
+                        "reply_len": reply.len(),
+                        "user_len": line.len()
+                    }),
+                    &run_id,
+                );
+                // #endregion
                 println!("bot> {reply}\n");
                 conversation.push_user(line);
                 conversation.push_assistant(reply);
                 conversation.save(&chat_path)?;
             }
             Err(e) => {
+                // #region agent log
+                debug_ndjson::log(
+                    "H2",
+                    "main.rs:main",
+                    "chat_err",
+                    serde_json::json!({"error": e.to_string()}),
+                    &run_id,
+                );
+                // #endregion
                 tracing::error!(error = %e, "chat failed");
                 eprintln!("error: {e:#}");
             }
