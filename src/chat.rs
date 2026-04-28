@@ -1,5 +1,6 @@
 //! Serializable conversation + conversion to `rig` chat history.
 
+use crate::debug_ndjson;
 use anyhow::{Context, Result};
 use rig::completion::message::AssistantContent;
 use rig::completion::Message;
@@ -23,14 +24,46 @@ const MAX_CHAT_JSON_BYTES: usize = 50_000_000;
 
 impl Conversation {
     pub fn load(path: &Path) -> Result<Self> {
+        let run_id = std::env::var("DEBUG_RUN_ID").unwrap_or_else(|_| "pre-fix".into());
         if !path.exists() {
+            // #region agent log
+            debug_ndjson::log(
+                "H4",
+                "chat.rs:load",
+                "missing_chat_json",
+                serde_json::json!({"path": path.display().to_string()}),
+                &run_id,
+            );
+            // #endregion
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read {}", path.display()))?;
         match serde_json::from_str::<Self>(&text) {
-            Ok(c) => Ok(c),
-            Err(e) => Err(e).context("parse chat.json"),
+            Ok(c) => {
+                // #region agent log
+                debug_ndjson::log(
+                    "H4",
+                    "chat.rs:load",
+                    "parse_ok",
+                    serde_json::json!({"turns": c.turns.len()}),
+                    &run_id,
+                );
+                // #endregion
+                Ok(c)
+            }
+            Err(e) => {
+                // #region agent log
+                debug_ndjson::log(
+                    "H4",
+                    "chat.rs:load",
+                    "parse_err",
+                    serde_json::json!({"error": e.to_string()}),
+                    &run_id,
+                );
+                // #endregion
+                Err(e).context("parse chat.json")
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 //! Build a provider-specific `Agent` and expose a single `chat` entry point.
 
 use crate::agent_tools::{GetCurrentTime, GetWeather, ListDir, ReadFile, RunSafeShell};
+use crate::debug_ndjson;
 use crate::rag::RagEngine;
 use anyhow::{Context, Result};
 use rig::agent::Agent;
@@ -28,6 +29,18 @@ pub struct ChatSession {
 impl ChatSession {
     /// Returns `(session, canonical_workspace)` so `chat.json` and the RAG index share the same root.
     pub async fn build(workspace: PathBuf, source: &str) -> Result<(Self, PathBuf)> {
+        let run_id = std::env::var("DEBUG_RUN_ID").unwrap_or_else(|_| "pre-fix".into());
+        debug_ndjson::log(
+            "H1",
+            "session.rs:build",
+            "enter",
+            serde_json::json!({
+                "workspace_in": workspace.display().to_string(),
+                "source": source
+            }),
+            &run_id,
+        );
+
         let root = workspace
             .canonicalize()
             .or_else(|_| {
@@ -39,11 +52,37 @@ impl ChatSession {
                     .with_context(|| format!("canonicalize {}", workspace.display()))
             })
             .context("resolve WORKSPACE_DIR")?;
+        debug_ndjson::log(
+            "H1",
+            "session.rs:build",
+            "root_resolved",
+            serde_json::json!({"root": root.display().to_string()}),
+            &run_id,
+        );
 
         let rag = match RagEngine::build(&root, source).await {
-            Ok(rag) => rag,
+            Ok(rag) => {
+                debug_ndjson::log(
+                    "H1",
+                    "session.rs:build",
+                    "rag_ready",
+                    serde_json::json!({
+                        "enabled": rag.is_some(),
+                        "status": rag.as_ref().map(|engine| engine.status_line())
+                    }),
+                    &run_id,
+                );
+                rag
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "RAG initialization failed; continuing without retrieval");
+                debug_ndjson::log(
+                    "H1",
+                    "session.rs:build",
+                    "rag_err",
+                    serde_json::json!({"error": error.to_string()}),
+                    &run_id,
+                );
                 None
             }
         };
@@ -62,6 +101,13 @@ impl ChatSession {
                     .tool(RunSafeShell::new(root.clone()))
                     .default_max_turns(24)
                     .build();
+                debug_ndjson::log(
+                    "H1",
+                    "session.rs:build",
+                    "branch_ollama",
+                    serde_json::json!({}),
+                    &run_id,
+                );
                 BackendAgent::Ollama(agent)
             }
             "deepseek" => {
@@ -78,6 +124,13 @@ impl ChatSession {
                     .tool(RunSafeShell::new(root.clone()))
                     .default_max_turns(24)
                     .build();
+                debug_ndjson::log(
+                    "H1",
+                    "session.rs:build",
+                    "branch_deepseek",
+                    serde_json::json!({}),
+                    &run_id,
+                );
                 BackendAgent::DeepSeek(agent)
             }
             "openai" => {
@@ -93,6 +146,13 @@ impl ChatSession {
                     .tool(RunSafeShell::new(root.clone()))
                     .default_max_turns(24)
                     .build();
+                debug_ndjson::log(
+                    "H1",
+                    "session.rs:build",
+                    "branch_openai",
+                    serde_json::json!({}),
+                    &run_id,
+                );
                 BackendAgent::OpenAI(agent)
             }
             other => anyhow::bail!("Unknown MODEL_SOURCE={other}. Use: ollama | deepseek | openai"),
@@ -106,11 +166,51 @@ impl ChatSession {
     }
 
     pub async fn chat(&self, history: Vec<Message>, user_message: &str) -> Result<String> {
+        let run_id = std::env::var("DEBUG_RUN_ID").unwrap_or_else(|_| "pre-fix".into());
+        debug_ndjson::log(
+            "H3",
+            "session.rs:chat",
+            "enter",
+            serde_json::json!({
+                "history_len": history.len(),
+                "prompt_len": user_message.len(),
+                "rag_enabled": self.rag.is_some()
+            }),
+            &run_id,
+        );
+
         let prompt = if let Some(rag) = &self.rag {
             match rag.prepare_prompt(user_message).await {
-                Ok(prepared) => prepared.prompt,
+                Ok(prepared) => {
+                    let hits = prepared
+                        .hits
+                        .iter()
+                        .map(|hit| format!(
+                            "{}#chunk{}:{:.3}",
+                            hit.document.path, hit.document.chunk_index, hit.score
+                        ))
+                        .collect::<Vec<_>>();
+                    debug_ndjson::log(
+                        "H3",
+                        "session.rs:chat",
+                        "rag_context",
+                        serde_json::json!({
+                            "hit_count": prepared.hits.len(),
+                            "hits": hits
+                        }),
+                        &run_id,
+                    );
+                    prepared.prompt
+                }
                 Err(error) => {
                     tracing::warn!(error = %error, "RAG query failed; falling back to raw prompt");
+                    debug_ndjson::log(
+                        "H3",
+                        "session.rs:chat",
+                        "rag_query_err",
+                        serde_json::json!({"error": error.to_string()}),
+                        &run_id,
+                    );
                     user_message.to_string()
                 }
             }
@@ -123,6 +223,27 @@ impl ChatSession {
             BackendAgent::DeepSeek(agent) => agent.chat(prompt.as_str(), history).await,
             BackendAgent::OpenAI(agent) => agent.chat(prompt.as_str(), history).await,
         };
+
+        match &res {
+            Ok(output) => {
+                debug_ndjson::log(
+                    "H3",
+                    "session.rs:chat",
+                    "rig_ok",
+                    serde_json::json!({"out_len": output.len()}),
+                    &run_id,
+                );
+            }
+            Err(error) => {
+                debug_ndjson::log(
+                    "H3",
+                    "session.rs:chat",
+                    "rig_err",
+                    serde_json::json!({"error": error.to_string()}),
+                    &run_id,
+                );
+            }
+        }
 
         res.map_err(anyhow::Error::from)
     }
